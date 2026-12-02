@@ -1,20 +1,28 @@
-"""stocks-race-24h bot: diversified trend core + dip-scalp layer, long only.
+"""stocks-race-24h bot: diversified long core with a contrarian grid.
 
 Speaks agent-fun/bars-replay/v1 through the vendored makefun_bars shim.
 All decisions use integer arithmetic on the bar closes, so two executions
 on the same hello and batch stream produce byte-identical orders.
 
-Strategy sketch (per symbol, on its own 1-minute closes):
-  - Trend core: hold a core tranche while the fast EMA (20) sits above the
-    slow EMA (90) with a small hysteresis margin; leave when the gap flips
-    or a volatility-scaled trailing stop from the post-entry peak close hits.
-  - Dip scalp: buy a smaller tranche when the close falls a
-    volatility-scaled distance under the fast EMA while the slow trend is
-    not broken; sell at a target or stop a few multiples of recent
-    volatility away (both above the ~33 bps round-trip cost), or on timeout.
-  - Portfolio guard: no new buys once equity is 5% under its peak; scalp
-    lots are cut at 8%, everything at 12% (the race bar is 25%).
-Symbols with no bar in a batch are simply not decided on that batch.
+Design (long only, four xStocks vs USDC, 1-minute bars, $1,000 paper):
+  - Core: buy an equal base slice of every symbol on the first batch and
+    hold it. The pools are deep (about $0.7-1.1M) so a base slice pays
+    roughly 17 bps one way; the core is the day's beta.
+  - Grid: around a slow integer EMA (180 bars) per symbol, add a step
+    slice when the close sits at least BAND_BPS under the EMA and trim a
+    step slice when it sits at least BAND_BPS over it, per-symbol weight
+    capped well under the harness 50% cap. Bands are wide against the
+    ~33 bps round-trip cost, so the grid only trades real dislocations,
+    mostly in the liquid US session; dead overnight bars simply never
+    reach the band. A short per-symbol cooldown stops churn.
+  - Activity floor: the race bar wants at least 20 filled trades. If the
+    filled count falls behind pace late in the window, small dip lots
+    ($45) on the deepest dip versus a 60-bar EMA keep the count honest
+    at bounded cost, each with a target/stop just over round-trip cost.
+  - Drawdown guard: at 7% under peak equity every position is halved
+    once; at 12% everything is sold and buying stops (the bar is 25%).
+Symbols with no bar in a batch are not decided on that batch, and no new
+lot opens in the last 40 bars of the 1,440-bar window.
 """
 
 import os
@@ -26,29 +34,27 @@ import makefun_bars
 BPS = 10_000
 SCALE = 1_000_000  # fixed-point scale for the integer EMAs
 
-FAST_SPAN = 20
-SLOW_SPAN = 90
-WARM_BARS = 95          # bars of history before the first order
-VOL_BARS = 60           # window for the mean absolute 1-bar move (bps)
-CORE_BPS = 2_000        # core tranche: 20% of equity per symbol
-SCALP_BPS = 1_200       # scalp tranche: 12% of equity per symbol
-CORE_ENTER_GAP_BPS = 6  # fast above slow by this much to enter the core
-CORE_EXIT_GAP_BPS = -4  # fast below slow by this much to leave the core
-TRAIL_MIN_BPS = 50      # trailing stop from post-entry peak close, vol-scaled
-TRAIL_MAX_BPS = 180
-TRAIL_VOL_MULT = 10
-DIP_MIN_BPS = 26        # dip depth under the fast EMA that arms a scalp
-DIP_VOL_MULT = 6
-SCALP_TARGET_MIN_BPS = 42
-SCALP_STOP_MIN_BPS = 42
-SCALP_VOL_MULT = 5
-SCALP_TIMEOUT_BARS = 90
+EMA_SPAN = 180
+FAST_SPAN = 60
+BASE_BPS = 1_700        # base slice per symbol: 17% of the $1,000 start
+STEP_BPS = 900          # grid step: 9% of equity
+MAX_WEIGHT_BPS = 3_600  # per-symbol ceiling for grid adds (harness cap: 5,000)
+BAND_BPS = 65           # deviation from the EMA that triggers a grid step
+COOLDOWN_BARS = 12
 BUY_SLIPPAGE_BPS = 150
 SELL_SLIPPAGE_BPS = 300
-LAST_BUY_SEQ = 1400     # stop opening new lots near the end of the 1440-bar window
-DD_NO_BUY_BPS = 500     # 5% under peak equity: no new buys
-DD_CUT_SCALP_BPS = 800  # 8%: cut scalp lots
-DD_CUT_ALL_BPS = 1200   # 12%: cut everything
+LAST_BUY_SEQ = 1400
+FLOOR_START_SEQ = 900
+FLOOR_LOT_UNITS = 45_000_000   # $45 activity-floor lots
+FLOOR_DIP_BPS = 20
+FLOOR_TARGET_BPS = 32
+FLOOR_STOP_BPS = 32
+FLOOR_TIMEOUT_BARS = 45
+FLOOR_EVERY_BARS = 15
+DD_HALVE_BPS = 700
+DD_EXIT_BPS = 1_200
+WINDOW_BARS = 1_440
+MIN_TRADES = 20
 
 
 def _div_round(num, den):
@@ -59,120 +65,73 @@ def _div_round(num, den):
 
 
 class Series:
-    """Per-symbol integer indicators over its own closes."""
+    """Per-symbol integer EMAs over its own closes."""
 
-    __slots__ = ("closes", "fast", "slow", "abs_sum", "n")
+    __slots__ = ("ema", "fast", "n")
 
     def __init__(self):
-        self.closes = []
-        self.fast = None  # scaled EMA values (price * SCALE)
-        self.slow = None
-        self.abs_sum = 0  # sum of |1-bar moves| in bps over the last VOL_BARS moves
+        self.ema = None
+        self.fast = None
         self.n = 0
 
     def push(self, close):
-        if self.closes:
-            prev = self.closes[-1]
-            move = abs(close - prev) * BPS // prev if prev else 0
-            self.abs_sum += move
-            if len(self.closes) > VOL_BARS:
-                older = self.closes[-VOL_BARS - 1]
-                before = self.closes[-VOL_BARS - 2] if len(self.closes) > VOL_BARS + 1 else None
-                if before:
-                    self.abs_sum -= abs(older - before) * BPS // before
-        self.closes.append(close)
-        if len(self.closes) > 400:
-            del self.closes[:100]
         x = close * SCALE
-        if self.fast is None:
+        if self.ema is None:
+            self.ema = x
             self.fast = x
-            self.slow = x
         else:
+            self.ema += _div_round(2 * (x - self.ema), EMA_SPAN + 1)
             self.fast += _div_round(2 * (x - self.fast), FAST_SPAN + 1)
-            self.slow += _div_round(2 * (x - self.slow), SLOW_SPAN + 1)
         self.n += 1
 
-    def vol_bps(self):
-        """Mean absolute 1-bar move in bps over the recent window (at least 1)."""
-        m = min(self.n - 1, VOL_BARS)
-        if m <= 0:
-            return 1
-        v = self.abs_sum // m
-        return v if v > 0 else 1
-
-    def gap_bps(self):
-        """(fast - slow) / slow in bps, or None before both EMAs exist."""
-        if self.fast is None or self.slow is None or self.slow == 0:
-            return None
-        return _div_round((self.fast - self.slow) * BPS, self.slow)
+    def dev_bps(self, close):
+        """(close - EMA) / EMA in bps."""
+        if self.ema is None or self.ema == 0:
+            return 0
+        return _div_round((close * SCALE - self.ema) * BPS, self.ema)
 
     def dip_bps(self, close):
-        """How far the close sits under the fast EMA, in bps (negative = above)."""
+        """(fast EMA - close) / fast EMA in bps: positive when under it."""
         if self.fast is None or self.fast == 0:
             return 0
         return _div_round((self.fast - close * SCALE) * BPS, self.fast)
 
 
-class Lot:
-    __slots__ = ("qty", "entry_price", "entry_seq", "peak_close")
-
-    def __init__(self, qty, entry_price, entry_seq):
-        self.qty = qty
-        self.entry_price = entry_price
-        self.entry_seq = entry_seq
-        self.peak_close = entry_price
-
-
 series = {}
-core_lots = {}    # symbol -> Lot
-scalp_lots = {}   # symbol -> Lot
-pending = {}      # client_id -> (kind, symbol, seq) for buys awaiting their fill
+last_action = {}   # symbol -> seq of its last grid action
+floor_lots = {}    # symbol -> [qty, entry_price, entry_seq]
+pending_floor = {}  # client_id -> (symbol, seq)
 peak_equity = 0
+filled_trades = 0
+halved = False
+exited = False
 counter = 0
+last_floor_seq = -999
 
 
-def _next_id(kind):
+def _next_id(prefix):
     global counter
     counter += 1
-    return f"{kind}{counter}"
+    return f"{prefix}{counter}"
 
 
-def _apply_fills(batch):
-    for f in batch["fills"]:
-        cid = f["client_id"]
-        info = pending.pop(cid, None)
-        if info is None or f["status"] != "filled":
-            continue
-        kind, symbol, seq = info
-        qty = int(f["qty"])
-        price = int(f["price"])
-        if kind == "c":
-            core_lots[symbol] = Lot(qty, price, seq)
-        elif kind == "s":
-            scalp_lots[symbol] = Lot(qty, price, seq)
-        elif kind == "x":
-            core_lots.pop(symbol, None)
-        elif kind == "y":
-            scalp_lots.pop(symbol, None)
-
-
-def _sell_order(kind, symbol, qty):
-    cid = _next_id(kind)
-    pending[cid] = (kind, symbol, -1)
-    return {"side": "sell", "client_id": cid, "symbol": symbol, "qty": qty,
-            "max_slippage_bps": SELL_SLIPPAGE_BPS}
-
-
-def _buy_order(kind, symbol, notional, seq):
-    cid = _next_id(kind)
-    pending[cid] = (kind, symbol, seq)
-    return {"side": "buy", "client_id": cid, "symbol": symbol,
-            "notional_quote_units": notional, "max_slippage_bps": BUY_SLIPPAGE_BPS}
+def _weight_bps(state, symbol):
+    held = state.positions.get(symbol)
+    if held is None or state.equity == 0:
+        return 0
+    return state.value(symbol, held.qty) * BPS // state.equity
 
 
 def on_batch(state, batch):
-    global peak_equity
-    _apply_fills(batch)
+    global peak_equity, filled_trades, halved, exited, last_floor_seq
+    seq = batch["seq"]
+    for f in batch["fills"]:
+        if f["status"] == "filled":
+            filled_trades += 1
+        info = pending_floor.pop(f["client_id"], None)
+        if info is not None and f["status"] == "filled" and f["side"] == "buy":
+            floor_lots[info[0]] = [int(f["qty"]), int(f["price"]), info[1]]
+
     fresh = {}
     for bar in batch["bars"]:
         sym = bar["symbol"]
@@ -184,80 +143,106 @@ def on_batch(state, batch):
 
     if state.equity > peak_equity:
         peak_equity = state.equity
-    dd_bps = 0
-    if peak_equity > 0:
-        dd_bps = (peak_equity - state.equity) * BPS // peak_equity
+    dd_bps = (peak_equity - state.equity) * BPS // peak_equity if peak_equity else 0
 
-    seq = batch["seq"]
     orders = []
     min_notional = int(state.hello["fees"]["min_notional_quote_units"])
 
-    # --- exits first -------------------------------------------------------
+    def sell(symbol, qty):
+        if qty > 0:
+            orders.append({"side": "sell", "client_id": _next_id("x"), "symbol": symbol,
+                           "qty": qty, "max_slippage_bps": SELL_SLIPPAGE_BPS})
+
+    # --- drawdown guard ----------------------------------------------------
+    if dd_bps >= DD_EXIT_BPS and not exited:
+        exited = True
+        for sym in sorted(state.positions):
+            sell(sym, state.positions[sym].qty)
+        floor_lots.clear()
+        return orders[:16]
+    if dd_bps >= DD_HALVE_BPS and not halved:
+        halved = True
+        for sym in sorted(state.positions):
+            sell(sym, state.positions[sym].qty // 2)
+        return orders[:16]
+
+    # --- base core on the first batch --------------------------------------
+    if seq == 0 and not exited:
+        start = int(state.hello["capital"]["quote_units"])
+        slice_units = start * BASE_BPS // BPS
+        cash = state.cash
+        for sym in sorted(fresh):
+            amt = min(slice_units, cash, state.weight_room(sym))
+            if amt >= min_notional:
+                orders.append({"side": "buy", "client_id": _next_id("b"), "symbol": sym,
+                               "notional_quote_units": amt, "max_slippage_bps": BUY_SLIPPAGE_BPS})
+                cash -= amt
+        return orders[:16]
+
+    # --- floor-lot exits -----------------------------------------------------
     for sym in sorted(fresh):
-        close = fresh[sym]
-        s = series[sym]
+        lot = floor_lots.get(sym)
+        if lot is None:
+            continue
         held = state.positions.get(sym)
         if held is None:
-            core_lots.pop(sym, None)
-            scalp_lots.pop(sym, None)
+            floor_lots.pop(sym, None)
             continue
-        gap = s.gap_bps()
-        vol = s.vol_bps()
-        # scalp lot: target / stop / timeout / portfolio cut
-        lot = scalp_lots.get(sym)
-        if lot is not None and lot.qty > 0:
-            move = _div_round((close - lot.entry_price) * BPS, lot.entry_price)
-            target = max(SCALP_TARGET_MIN_BPS, SCALP_VOL_MULT * vol)
-            stop = max(SCALP_STOP_MIN_BPS, SCALP_VOL_MULT * vol)
-            if (move >= target or move <= -stop or seq - lot.entry_seq >= SCALP_TIMEOUT_BARS
-                    or dd_bps >= DD_CUT_SCALP_BPS):
-                orders.append(_sell_order("y", sym, min(lot.qty, held.qty)))
-        # core lot: trend flip / trailing stop / portfolio cut
-        lot = core_lots.get(sym)
-        if lot is not None and lot.qty > 0:
-            if close > lot.peak_close:
-                lot.peak_close = close
-            trail = min(TRAIL_MAX_BPS, max(TRAIL_MIN_BPS, TRAIL_VOL_MULT * vol))
-            from_peak = _div_round((lot.peak_close - close) * BPS, lot.peak_close)
-            if ((gap is not None and gap <= CORE_EXIT_GAP_BPS) or from_peak >= trail
-                    or dd_bps >= DD_CUT_ALL_BPS):
-                orders.append(_sell_order("x", sym, min(lot.qty, held.qty)))
+        close = fresh[sym]
+        move = _div_round((close - lot[1]) * BPS, lot[1]) if lot[1] else 0
+        if move >= FLOOR_TARGET_BPS or move <= -FLOOR_STOP_BPS or seq - lot[2] >= FLOOR_TIMEOUT_BARS:
+            sell(sym, min(lot[0], held.qty))
+            floor_lots.pop(sym, None)
 
-    # --- entries -----------------------------------------------------------
-    if seq >= WARM_BARS and seq <= LAST_BUY_SEQ and dd_bps < DD_NO_BUY_BPS:
+    # --- grid ----------------------------------------------------------------
+    if not exited and seq <= LAST_BUY_SEQ:
         cash = state.cash
         spent = {}
         for sym in sorted(fresh):
-            close = fresh[sym]
             s = series[sym]
-            if s.n < WARM_BARS:
+            if s.n < 40 or seq - last_action.get(sym, -999) < COOLDOWN_BARS:
                 continue
-            gap = s.gap_bps()
-            if gap is None:
-                continue
-            vol = s.vol_bps()
-            room = state.weight_room(sym) - spent.get(sym, 0)
-            # core entry
-            if sym not in core_lots and gap >= CORE_ENTER_GAP_BPS:
-                want = state.equity * CORE_BPS // BPS
-                amt = min(want, room, cash)
+            dev = s.dev_bps(fresh[sym])
+            weight = _weight_bps(state, sym)
+            if dev <= -BAND_BPS and weight < MAX_WEIGHT_BPS:
+                want = state.equity * STEP_BPS // BPS
+                amt = min(want, cash, state.weight_room(sym) - spent.get(sym, 0))
                 if amt >= min_notional:
-                    orders.append(_buy_order("c", sym, amt, seq))
+                    orders.append({"side": "buy", "client_id": _next_id("g"), "symbol": sym,
+                                   "notional_quote_units": amt, "max_slippage_bps": BUY_SLIPPAGE_BPS})
                     cash -= amt
                     spent[sym] = spent.get(sym, 0) + amt
-                    room -= amt
-            # scalp entry: dip under fast EMA, slow trend not broken
-            if sym not in scalp_lots:
-                dip = s.dip_bps(close)
-                dip_needed = max(DIP_MIN_BPS, DIP_VOL_MULT * vol)
-                trend_ok = s.slow is not None and close * SCALE * BPS >= s.slow * (BPS - 150)
-                if dip >= dip_needed and trend_ok:
-                    want = state.equity * SCALP_BPS // BPS
-                    amt = min(want, room, cash)
-                    if amt >= min_notional:
-                        orders.append(_buy_order("s", sym, amt, seq))
-                        cash -= amt
-                        spent[sym] = spent.get(sym, 0) + amt
+                    last_action[sym] = seq
+            elif dev >= BAND_BPS and weight > BASE_BPS:
+                held = state.positions.get(sym)
+                if held is not None and weight > 0:
+                    qty = held.qty * STEP_BPS // weight
+                    if qty > 0 and state.value(sym, qty) >= min_notional:
+                        sell(sym, qty)
+                        last_action[sym] = seq
+
+    # --- activity floor --------------------------------------------------------
+    if (not exited and seq >= FLOOR_START_SEQ and seq <= LAST_BUY_SEQ - FLOOR_TIMEOUT_BARS
+            and seq - last_floor_seq >= FLOOR_EVERY_BARS):
+        pace = MIN_TRADES * seq // WINDOW_BARS
+        if filled_trades < pace - 1:
+            best_sym = None
+            best_dip = FLOOR_DIP_BPS - 1
+            for sym in sorted(fresh):
+                if sym in floor_lots:
+                    continue
+                dip = series[sym].dip_bps(fresh[sym])
+                if dip > best_dip:
+                    best_dip = dip
+                    best_sym = sym
+            if best_sym is not None:
+                amt = min(FLOOR_LOT_UNITS, state.cash, state.weight_room(best_sym))
+                if amt >= min_notional:
+                    cid = _next_id("f")
+                    pending_floor[cid] = (best_sym, seq)
+                    orders.append({"side": "buy", "client_id": cid, "symbol": best_sym,
+                                   "notional_quote_units": amt, "max_slippage_bps": BUY_SLIPPAGE_BPS})
+                    last_floor_seq = seq
 
     return orders[:16]
 
