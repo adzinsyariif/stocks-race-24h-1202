@@ -112,6 +112,7 @@ peak_equity = 0
 filled_trades = 0
 halved = False
 exited = False
+base_done = False
 counter = 0
 last_floor_seq = -999
 
@@ -130,7 +131,7 @@ def _weight_bps(state, symbol):
 
 
 def on_batch(state, batch):
-    global peak_equity, filled_trades, halved, exited, last_floor_seq
+    global peak_equity, filled_trades, halved, exited, last_floor_seq, base_done
     seq = batch["seq"]
     for f in batch["fills"]:
         if f["status"] == "filled":
@@ -147,6 +148,9 @@ def on_batch(state, batch):
             s = series[sym] = Series()
         s.push(int(bar["c"]))
         fresh[sym] = int(bar["c"])
+
+    if state.warming_up:
+        return []
 
     if state.equity > peak_equity:
         peak_equity = state.equity
@@ -173,8 +177,9 @@ def on_batch(state, batch):
             sell(sym, state.positions[sym].qty // 2)
         return orders[:16]
 
-    # --- base core on the first batch --------------------------------------
-    if seq == 0 and not exited:
+    # --- base core on the first tradable batch ------------------------------
+    if not base_done and not exited:
+        base_done = True
         start = int(state.hello["capital"]["quote_units"])
         slice_units = start * BASE_BPS // BPS
         cash = state.cash
