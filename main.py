@@ -16,11 +16,14 @@ Design (long only, four xStocks vs USDC, 1-minute bars, $1,000 paper):
     mostly in the liquid US session; dead overnight bars simply never
     reach the band. A short per-symbol cooldown stops churn.
   - Activity floor: the race bar wants at least 20 filled trades. If the
-    filled count falls behind pace late in the window, small dip lots
-    ($45) on the deepest dip versus a 60-bar EMA keep the count honest
-    at bounded cost, each with a target/stop just over round-trip cost.
-  - Drawdown guard: at 7% under peak equity every position is halved
-    once; at 12% everything is sold and buying stops (the bar is 25%).
+    filled count falls behind pace, small dip lots ($40) on the deepest
+    dip versus a 60-bar EMA keep the count honest at bounded cost, each
+    with a target/stop just over round-trip cost; the dip bar lowers
+    late in the window so even a dead-quiet day still reaches the count.
+  - Drawdown guard: at 6% under peak equity every position is halved
+    once; at 10% everything is sold and buying stops (the bar is 25%).
+    The grid also leaves a $50 cash reserve untouched so an activity
+    floor lot can always be funded late in the window.
 Symbols with no bar in a batch are not decided on that batch, and no new
 lot opens in the last 40 bars of the 1,440-bar window.
 """
@@ -39,22 +42,26 @@ FAST_SPAN = 60
 BASE_BPS = 1_700        # base slice per symbol: 17% of the $1,000 start
 STEP_BPS = 900          # grid step: 9% of equity
 MAX_WEIGHT_BPS = 3_600  # per-symbol ceiling for grid adds (harness cap: 5,000)
-BAND_BPS = 65           # deviation from the EMA that triggers a grid step
-COOLDOWN_BARS = 12
+BAND_BPS = 60           # deviation from the EMA that triggers a grid step
+COOLDOWN_BARS = 8
 BUY_SLIPPAGE_BPS = 150
 SELL_SLIPPAGE_BPS = 300
 LAST_BUY_SEQ = 1400
-FLOOR_START_SEQ = 900
-FLOOR_LOT_UNITS = 45_000_000   # $45 activity-floor lots
-FLOOR_DIP_BPS = 20
-FLOOR_TARGET_BPS = 32
-FLOOR_STOP_BPS = 32
-FLOOR_TIMEOUT_BARS = 45
-FLOOR_EVERY_BARS = 15
-DD_HALVE_BPS = 700
-DD_EXIT_BPS = 1_200
+FLOOR_START_SEQ = 700
+FLOOR_LOT_UNITS = 40_000_000   # $40 activity-floor lots
+FLOOR_DIP_BPS = 8
+FLOOR_LATE_SEQ = 1200
+FLOOR_LATE_DIP_BPS = 3
+FLOOR_TARGET_BPS = 30
+FLOOR_STOP_BPS = 30
+FLOOR_TIMEOUT_BARS = 40
+FLOOR_EVERY_BARS = 12
+DD_HALVE_BPS = 600
+DD_EXIT_BPS = 1_000
+FLOOR_RESERVE_UNITS = 50_000_000  # cash the grid never spends, so floor lots always fund
 WINDOW_BARS = 1_440
 MIN_TRADES = 20
+FLOOR_PACE_TRADES = 24  # pace target above the bar, so the count lands with margin
 
 
 def _div_round(num, den):
@@ -196,7 +203,9 @@ def on_batch(state, batch):
 
     # --- grid ----------------------------------------------------------------
     if not exited and seq <= LAST_BUY_SEQ:
-        cash = state.cash
+        cash = state.cash - FLOOR_RESERVE_UNITS
+        if cash < 0:
+            cash = 0
         spent = {}
         for sym in sorted(fresh):
             s = series[sym]
@@ -224,10 +233,11 @@ def on_batch(state, batch):
     # --- activity floor --------------------------------------------------------
     if (not exited and seq >= FLOOR_START_SEQ and seq <= LAST_BUY_SEQ - FLOOR_TIMEOUT_BARS
             and seq - last_floor_seq >= FLOOR_EVERY_BARS):
-        pace = MIN_TRADES * seq // WINDOW_BARS
-        if filled_trades < pace - 1:
+        pace = FLOOR_PACE_TRADES * seq // WINDOW_BARS
+        if filled_trades < pace:
+            dip_floor = FLOOR_LATE_DIP_BPS if seq >= FLOOR_LATE_SEQ else FLOOR_DIP_BPS
             best_sym = None
-            best_dip = FLOOR_DIP_BPS - 1
+            best_dip = dip_floor - 1
             for sym in sorted(fresh):
                 if sym in floor_lots:
                     continue
